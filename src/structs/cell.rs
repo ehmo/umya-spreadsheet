@@ -14,6 +14,7 @@ use crate::structs::SharedStringItem;
 use crate::structs::SharedStringTable;
 use crate::structs::Style;
 use crate::structs::Stylesheet;
+use crate::structs::TextElement;
 use crate::structs::UInt32Value;
 use crate::traits::AdjustmentCoordinate;
 use crate::traits::AdjustmentCoordinateWith2Sheet;
@@ -384,6 +385,8 @@ impl Cell {
         }
 
         let mut string_value: String = String::new();
+        let mut inline_rich_text = RichText::default();
+        let mut has_inline_rich_text = false;
         let mut buf = Vec::new();
         loop {
             match reader.read_event_into(&mut buf) {
@@ -393,6 +396,12 @@ impl Cell {
                         let mut obj = CellFormula::default();
                         obj.set_attributes(reader, e, false, &cell_reference, formula_shared_list);
                         self.cell_value.set_formula_obj(obj);
+                    }
+                    b"r" if type_value == "inlineStr" => {
+                        let mut element = TextElement::default();
+                        element.set_attributes(reader, e);
+                        inline_rich_text.add_rich_text_elements(element);
+                        has_inline_rich_text = true;
                     }
                     b"t" => {
                         if let Some(Ok(attribute)) = e.attributes().next() {
@@ -440,7 +449,11 @@ impl Cell {
                     },
                     b"is" => {
                         if type_value == "inlineStr" {
-                            self.set_value_string_crate(&string_value);
+                            if has_inline_rich_text {
+                                self.set_rich_text(inline_rich_text.clone());
+                            } else {
+                                self.set_value_string_crate(&string_value);
+                            }
                         }
                     }
                     b"c" => return,
@@ -645,5 +658,49 @@ mod tests {
         assert_eq!(cell.get_formatted_value(), "0050");
         assert_eq!(cell.get_data_type(), "s");
         assert!(cell.get_value_number().is_none());
+    }
+
+    #[test]
+    fn inline_rich_text_keeps_all_runs_and_formatting() {
+        let mut reader = Reader::from_str(
+            r#"<c r="A1" t="inlineStr"><is><r><rPr><b/></rPr><t>Rich</t></r><r><t xml:space="preserve"> text</t></r><r><rPr><i/></rPr><t> stays</t></r><r><t> whole</t></r></is></c>"#,
+        );
+        let cell_start = match reader.read_event().unwrap() {
+            Event::Start(event) => event,
+            event => panic!("expected cell start event, got {event:?}"),
+        };
+        let mut cell = Cell::default();
+        let mut formula_shared_list = HashMap::new();
+
+        cell.set_attributes(
+            &mut reader,
+            &cell_start,
+            &SharedStringTable::default(),
+            &Stylesheet::default(),
+            false,
+            &mut formula_shared_list,
+        );
+
+        let rich = cell
+            .get_cell_value()
+            .get_raw_value()
+            .get_rich_text()
+            .expect("inline rich text remains rich text");
+        assert_eq!(rich.get_text(), "Rich text stays whole");
+        assert_eq!(rich.get_rich_text_elements().len(), 4);
+        assert_eq!(
+            rich.get_rich_text_elements()[0]
+                .get_run_properties()
+                .expect("first run has formatting")
+                .get_bold(),
+            &true,
+        );
+        assert_eq!(
+            rich.get_rich_text_elements()[2]
+                .get_run_properties()
+                .expect("third run has formatting")
+                .get_italic(),
+            &true,
+        );
     }
 }
